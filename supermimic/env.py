@@ -92,7 +92,10 @@ class TrackingSim:
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
         self.G_max = MAX_STEP_REWARD / (1 - gamma)
-        self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
+        # an unvisited bin reads G_max, so the focus share goes to bins measured to be hard, not to the (on BONES-SEED,
+        # ~10^6) bins never tried; bin_n makes the first visits a plain mean before the EMA takes over
+        self.bin_G = torch.full((motion.num_bins,), self.G_max, device=dev)
+        self.bin_n = torch.zeros(motion.num_bins, device=dev)
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
@@ -200,7 +203,8 @@ class TrackingSim:
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
         term = self.mdp.termination(S1, f1)
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
-        timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        at_clip_end = f1 >= clip_end
+        timeout = at_clip_end | (ep_step + 1 >= self.max_episode_steps)
         done = term | timeout
         out = {
             "s": flatten_state(S), "a": a.clone(), "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r,
@@ -218,12 +222,17 @@ class TrackingSim:
             return out
         ids = done.nonzero(as_tuple=False).squeeze(-1)
         if len(ids) > 0:
-            # bin return estimate; truncated episodes bootstrap with their mean reward
+            # bin return estimate. A fall ends the return; a time-out continues from the value of the bin it stopped in;
+            # the clip's end continues from the mean bin value, since its successor has no bin. (Bootstrapping with the
+            # episode's own mean reward scored the 1-2 step episodes that start just before a clip end, still shaken by
+            # the reset noise, as the worst bins, and the focus share then piled onto clip ends.)
             T = self.ep_step[ids].float()
-            boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1 - self.gamma))
-            G = self.ep_disc_ret[ids] + boot
+            v_next = torch.where(at_clip_end[ids], self.bin_G.mean(), self.bin_G[self.motion.frame_bin[f1[ids]]])
+            G = self.ep_disc_ret[ids] + torch.where(term[ids], 0.0, (self.gamma**T) * v_next)
             b = self.start_bin[ids]
-            self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
+            self.bin_n.index_put_((b,), self.bin_n[b] + 1)
+            w = torch.clamp(1.0 / self.bin_n[b], min=0.2)
+            self.bin_G.index_put_((b,), (1 - w) * self.bin_G[b] + w * G)
             out["ep_len"] = T
             out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
             self.reset(ids)

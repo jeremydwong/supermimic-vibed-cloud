@@ -27,9 +27,13 @@ from supermimic.motion_io import read_clip, resample  # noqa: E402
 
 MIN_FRAMES = 2  # finite differences need at least two frames per clip
 IN_FLIGHT = 4096  # archive members read ahead of the parsing workers (bounds memory)
-# BONES-SEED props the body rests on, climbs or pushes against; the simulation has only a flat floor. Our reconstruction
-# of the paper's filter: it keeps 130,304 of 142,220 motions (the paper reports 129,514). Hand-held objects are kept.
-SUPPORT_PROPS = re.compile(r"box|crate|chair|wall|table|crutch|obstacle|ladder|stairs|pad|edge|bench|railing|^scaffolding$|tree \(scaffolding\)|log|cupboard|fridge")
+# BONES-SEED props (content_props labels, matched whole) the body sits on, stands on, leans on or hangs from; the
+# simulation has only a flat floor. Hand-held objects, things only touched (tables, fridges, crates carried, obstacles
+# kicked) and landing mats ("foam pad", "safety pad": the flips and rolls) are kept, since the robot can perform those
+# motions on bare ground. Our reconstruction of the paper's filter (the paper keeps 129,514 of 142,220 motions).
+SUPPORT_PROPS = {"chair", "bench", "sunbed", "wall", "crutch", "crutches", "ladder", "stairs", "edge", "railing",
+                 "scaffolding", "big obstacle", "horizontal bar"}  # fmt: skip
+SUPPORT_BOX = re.compile(r"^\d+cm box$")  # boxes stepped onto or jumped off
 
 
 def cpu_count():
@@ -86,7 +90,7 @@ def main():
             ok &= ~meta.is_mirror.astype(bool)
         if args.drop_support_props:
             props = meta.content_props.astype(str).str.lower().str.replace(",", ";").str.split(";")
-            ok &= ~props.apply(lambda ts: any(SUPPORT_PROPS.search(t.strip()) for t in ts))
+            ok &= ~props.apply(lambda ts: any(t.strip() in SUPPORT_PROPS or SUPPORT_BOX.match(t.strip()) for t in ts))
         keep = {os.path.basename(x) for x in meta.move_g1_path[ok]}
     wanted = lambda f: keep is None or os.path.basename(f) in keep  # noqa: E731
 

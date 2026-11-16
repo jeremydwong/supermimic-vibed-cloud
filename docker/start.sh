@@ -14,7 +14,7 @@ VOL=/workspace/supermimic
 cd /opt/supermimic
 BONES=data/bones_seed
 BONES_NPZ=$BONES/g1_50hz_noprops.npz
-BONES_CLIPS=130304  # motions left by tools/pack_motions.py --drop_support_props
+BONES_CLIPS=134410  # motions left by tools/pack_motions.py --drop_support_props
 MOTION_ARG=""
 [ "$MOTIONS" = bones ] && MOTION_ARG="--motion_dir $BONES_NPZ"
 
