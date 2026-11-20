@@ -3,12 +3,15 @@
 # Env (set in the RunPod template): RUN (lafan1_main), ITERS (16000), BUDGET_HOURS (3.5),
 # AUTOSTOP (1: stop the pod after training/eval or when the budget is spent), TRAIN_ARGS, EVAL_ARGS,
 # MOTIONS (lafan1 | bones: BONES-SEED, needs HF_TOKEN of an account that accepted its license),
-# SKIP_GPU_CHECK (1: let the preflight pass without a GPU, for local tests only).
+# SKIP_GPU_CHECK (1: let the preflight pass without a GPU, for local tests only),
+# PIECE_HOURS (0: off. Else each boot trains until about this many hours after boot, evaluates the newest checkpoint
+# and stops; the next start resumes from last.pt. BUDGET_HOURS then caps the sum over all pieces).
 set -uo pipefail
 RUN=${RUN:-lafan1_main}
 ITERS=${ITERS:-16000}
 BUDGET_HOURS=${BUDGET_HOURS:-3.5}
 AUTOSTOP=${AUTOSTOP:-1}
+PIECE_HOURS=${PIECE_HOURS:-0}
 MOTIONS=${MOTIONS:-lafan1}
 VOL=/workspace/supermimic
 cd /opt/supermimic
@@ -26,12 +29,14 @@ stop_pod() {
 
 # training, then evaluation of any checkpoints the watcher has not scored, then stop (runs in tmux)
 if [ "${1:-}" = pipeline ]; then
-  RESUME=""
+  RESUME="" PIECE_ARGS="" LATEST=""
   [ -f "logs/$RUN/last.pt" ] && RESUME="--resume logs/$RUN/last.pt"
-  python supermimic/train.py --log_dir "logs/$RUN" --iterations "$ITERS" $RESUME $MOTION_ARG ${TRAIN_ARGS:-} 2>&1 | tee -a "logs/$RUN/stdout.log"
+  # leave room after training for the evaluation of all clips (~12 min on BONES-SEED) and the stop
+  [ "$PIECE_HOURS" != 0 ] && PIECE_ARGS="--stop_after_hours $(python3 -c "print(max(0.1, $PIECE_HOURS - ($(date +%s) - $2) / 3600 - 0.35))")" && LATEST=--latest
+  python supermimic/train.py --log_dir "logs/$RUN" --iterations "$ITERS" $RESUME $PIECE_ARGS $MOTION_ARG ${TRAIN_ARGS:-} 2>&1 | tee -a "logs/$RUN/stdout.log"
   rc=${PIPESTATUS[0]}
-  tmux kill-session -t eval_main
-  python supermimic/evaluate.py --run_dir "logs/$RUN" $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a "logs/$RUN/eval_stdout.log"
+  tmux kill-session -t eval_main 2>/dev/null
+  python supermimic/evaluate.py --run_dir "logs/$RUN" $LATEST $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a "logs/$RUN/eval_stdout.log"
   if [ "$rc" -ne 0 ]; then stop_pod "training FAILED (exit $rc), see logs/$RUN/stdout.log"; else stop_pod "training and evaluation finished"; fi
   exit 0
 fi
@@ -53,9 +58,12 @@ BUDGET_S=$(python3 -c "print(int($BUDGET_HOURS * 3600))")
 USED=$(cat "$VOL/.used_seconds" 2>/dev/null || echo 0)
 echo "[start.sh] $(date -u +%FT%TZ) boot; budget left $((BUDGET_S - USED))s" | tee -a "$VOL/start.log"
 if [ "$USED" -ge "$BUDGET_S" ]; then stop_pod "budget spent"; exec sleep infinity; fi
+BOOT=$(date +%s)
+PIECE_S=$(python3 -c "print(int(($PIECE_HOURS + 0.25) * 3600))")  # hard stop for a piece whose own stop failed
 (while sleep 30; do
   USED=$((USED + 30)) && echo "$USED" > "$VOL/.used_seconds"
   if [ "$USED" -ge "$BUDGET_S" ]; then stop_pod "budget of ${BUDGET_HOURS} h reached"; exit; fi
+  if [ "$PIECE_HOURS" != 0 ] && [ $(($(date +%s) - BOOT)) -ge "$PIECE_S" ]; then stop_pod "piece of ${PIECE_HOURS} h overran"; exit; fi
 done) &
 
 # preflight: fail fast, before any long step, if the environment is broken
@@ -103,6 +111,7 @@ if [ "$MOTIONS" = bones ]; then
 fi
 
 mkdir -p "logs/$RUN"
-tmux new-session -d -s eval_main "python supermimic/evaluate.py --run_dir logs/$RUN --watch $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a logs/$RUN/eval_stdout.log"
-tmux new-session -d -s "$RUN" "bash /opt/supermimic/docker/start.sh pipeline"
+# with pieces, no watcher: evaluating every checkpoint would take the GPU from training; each piece scores its last one
+[ "$PIECE_HOURS" = 0 ] && tmux new-session -d -s eval_main "python supermimic/evaluate.py --run_dir logs/$RUN --watch $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a logs/$RUN/eval_stdout.log"
+tmux new-session -d -s "$RUN" "bash /opt/supermimic/docker/start.sh pipeline $BOOT"
 exec sleep infinity

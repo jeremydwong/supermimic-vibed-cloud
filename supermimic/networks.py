@@ -9,6 +9,11 @@ from .mdp import INV_DIM, NUM_J, XI_DIM, invariant_features
 from .rotations import so3_exp, yaw_mat
 
 
+# per-component floors on the world-model error normalization (pos, rot, lin vel, ang vel, q, qd increments)
+WM_ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
+                          torch.full((NUM_J,), 3e-3), torch.full((NUM_J,), 5e-2)))  # fmt: skip
+
+
 def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
     layers, d = [], inp
     for h in hidden:

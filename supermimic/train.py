@@ -37,6 +37,7 @@ parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps befo
 parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-only iterations at the start")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
+parser.add_argument("--stop_after_hours", type=float, default=0.0, help="save and stop after this much training in this session (0: off)")
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data", "lafan1_g1"))
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
@@ -87,9 +88,7 @@ if args.resume:
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
 
 
-# per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
-ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
-                       torch.full((29,), 3e-3), torch.full((29,), 5e-2))).to(dev)  # fmt: skip
+ERR_FLOOR = networks.WM_ERR_FLOOR.to(dev)
 
 
 def _wm_rollout(s, a, xi):
@@ -262,6 +261,10 @@ with launch_simulation(sim_cfg, args):
     env = TrackingSim(sim_cfg, args.num_envs, motion, mdp, gamma=args.gamma)
     buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev)
     obs_hist = torch.zeros(args.num_envs, Hh, OBS_DIM, device=dev)
+    SAMPLER = ("bin_G", "bin_n", "bin_w_avg")
+    if args.resume and ck.get("sampler", {}).get("bin_G", torch.empty(0)).shape == env.bin_G.shape:
+        for k in SAMPLER:  # bin difficulty estimates, so a resumed run does not re-explore every bin
+            getattr(env, k).copy_(ck["sampler"][k])
 
     @torch.no_grad()
     def collect(n_steps: int, stats: dict):
@@ -290,12 +293,12 @@ with launch_simulation(sim_cfg, args):
                 stats["done"].append(out["done"].float().sum())
 
     stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
-    if start_it == 0:
-        collect(args.warmup_steps, stats)
+    collect(args.warmup_steps, stats)  # also on resume: the replay buffer is not saved
     log_f = open(os.path.join(args.log_dir, "train_log.csv"), "a")
     if start_it == 0:
         log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr\n")
-    t_start = time.time() - wall_offset
+    t_session = time.time()
+    t_start = t_session - wall_offset
     t_log = time.time()
     step_acc = 0.0
     agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
@@ -338,9 +341,11 @@ with launch_simulation(sim_cfg, args):
                   f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
             agg = {k: [] for k in agg}
-        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
+        stop = args.stop_after_hours > 0 and time.time() - t_session > args.stop_after_hours * 3600
+        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or stop:
             ck = {"wm": wm.state_dict(), "pi": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
                   "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
+                  "sampler": {k: getattr(env, k).clone() for k in SAMPLER},
                   "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
                   "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
             last = os.path.join(args.log_dir, "last.pt")
@@ -350,3 +355,6 @@ with launch_simulation(sim_cfg, args):
             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
             torch.save(small, path + ".tmp")
             os.replace(path + ".tmp", path)
+        if stop:
+            print(f"stopping after {args.stop_after_hours} h of training in this session (it {it + 1})", flush=True)
+            break
