@@ -37,6 +37,8 @@ if [ "${1:-}" = pipeline ]; then
   [ "$PIECE_HOURS" != 0 ] && PIECE_ARGS="--stop_after_hours $(python3 -c "print(max(0.1, $PIECE_HOURS - ($(date +%s) - $2) / 3600 - 0.35))")" && LATEST=--latest
   python supermimic/train.py --log_dir "logs/$RUN" --iterations "$ITERS" $RESUME $PIECE_ARGS $MOTION_ARG ${TRAIN_ARGS:-} 2>&1 | tee -a "logs/$RUN/stdout.log"
   rc=${PIPESTATUS[0]}
+  # exit 3: train.py's divergence guard tripped; nothing new worth scoring, so stop at once
+  if [ "$rc" -eq 3 ]; then grep "^\[diverged\]" "logs/$RUN/stdout.log" | tail -1 | to_console; stop_pod "training DIVERGED, see logs/$RUN/stdout.log"; exit 0; fi
   tmux kill-session -t eval_main 2>/dev/null
   python supermimic/evaluate.py --run_dir "logs/$RUN" $LATEST $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a "logs/$RUN/eval_stdout.log"
   grep "^\[eval\] it " "logs/$RUN/eval_stdout.log" | tail -3 | to_console

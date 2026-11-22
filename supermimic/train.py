@@ -52,6 +52,7 @@ import torch.nn as nn
 
 from supermimic.buffer import ReplayBuffer
 from supermimic.env import TrackingSim, make_sim
+from supermimic.health import DivergenceGuard
 from supermimic.kinematics import G1Kinematics
 from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MDP, OBS_DIM, invariant_features, normalize_xi, unflatten_state
 from supermimic.motion import MotionLib
@@ -302,6 +303,8 @@ with launch_simulation(sim_cfg, args):
     t_log = time.time()
     step_acc = 0.0
     agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+    guard = DivergenceGuard()
+    diverged = False
     for it in range(start_it, args.iterations):
         lr = lr_at(it)
         for o in (opt_wm, opt_pi, opt_v):
@@ -341,8 +344,14 @@ with launch_simulation(sim_cfg, args):
                   f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
             agg = {k: [] for k in agg}
+            if guard.update(row[6], row[4]):
+                print(f"[diverged] it {it + 1}: {guard.reason}; stopping without saving (last.pt and prev.pt are from before)", flush=True)
+                diverged = True
+                break
         stop = args.stop_after_hours > 0 and time.time() - t_session > args.stop_after_hours * 3600
-        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or stop:
+        if ((it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or stop) and not guard.healthy:
+            print(f"[unhealthy] it {it + 1}: {guard.reason}; checkpoint skipped", flush=True)
+        elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or stop:
             ck = {"wm": wm.state_dict(), "pi": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
                   "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
                   "sampler": {k: getattr(env, k).clone() for k in SAMPLER},
@@ -350,6 +359,8 @@ with launch_simulation(sim_cfg, args):
                   "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
             last = os.path.join(args.log_dir, "last.pt")
             torch.save(ck, last + ".tmp")
+            if os.path.exists(last):  # keep one older resumable state, in case the newest turns out bad
+                os.replace(last, os.path.join(args.log_dir, "prev.pt"))
             os.replace(last + ".tmp", last)
             small = {k: ck[k] for k in ("pi", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
@@ -358,3 +369,5 @@ with launch_simulation(sim_cfg, args):
         if stop:
             print(f"stopping after {args.stop_after_hours} h of training in this session (it {it + 1})", flush=True)
             break
+if diverged:
+    sys.exit(3)
