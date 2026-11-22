@@ -33,6 +33,7 @@ parser.add_argument("--action_noise", type=float, default=0.1)
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
 parser.add_argument("--no_critic", action="store_true")
+parser.add_argument("--critic_warmup_iters", type=int, default=300, help="critic-only iterations after a resume that had to re-initialize the critic")
 parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps before any update")
 parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-only iterations at the start")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000)
@@ -54,7 +55,7 @@ from supermimic.buffer import ReplayBuffer
 from supermimic.env import TrackingSim, make_sim
 from supermimic.health import DivergenceGuard
 from supermimic.kinematics import G1Kinematics
-from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MDP, OBS_DIM, invariant_features, normalize_xi, unflatten_state
+from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MAX_STEP_REWARD, MDP, OBS_DIM, invariant_features, normalize_xi, unflatten_state
 from supermimic.motion import MotionLib
 import supermimic.networks as networks
 from supermimic.networks import Critic, Policy, WorldModel
@@ -74,6 +75,9 @@ mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = 73 * K
 CRITIC_IN = INV_DIM + CRITIC_EXTRA + GOAL_DIM
+# no return can exceed this; the critic's bootstrap value and its targets are clamped to it, as in the authors' code.
+# Unclamped, bones_v2 diverged at it ~88,750: the policy chased critic values above the ceiling, which fed the targets.
+V_MAX = MAX_STEP_REWARD / (1 - args.gamma)
 
 wm = WorldModel().to(dev)
 pi = Policy(OBS_DIM, GOAL_DIM, hist=Hh).to(dev)
@@ -82,11 +86,18 @@ opt_wm = torch.optim.Adam(wm.parameters(), lr=args.lr)
 opt_pi = torch.optim.Adam(pi.parameters(), lr=args.lr, betas=(0.9, 0.95))
 opt_v = torch.optim.Adam(critic.parameters(), lr=args.lr)
 start_it, wall_offset, sim_steps = 0, 0.0, 0
+pi_frozen_until = 0  # the policy takes no steps before this iteration (a re-initialized critic is fit first)
 if args.resume:
     ck = torch.load(args.resume, map_location=dev)
-    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck["pi"]), critic.load_state_dict(ck["critic"])
-    opt_wm.load_state_dict(ck["opt_wm"]), opt_pi.load_state_dict(ck["opt_pi"]), opt_v.load_state_dict(ck["opt_v"])
+    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck["pi"])
+    opt_wm.load_state_dict(ck["opt_wm"]), opt_pi.load_state_dict(ck["opt_pi"])
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
+    if ck["critic"].keys() == critic.state_dict().keys():
+        critic.load_state_dict(ck["critic"]), opt_v.load_state_dict(ck["opt_v"])
+    else:  # checkpoint from before the critic had LayerNorm: keep its input normalizer, fit the rest anew
+        critic.norm.load_state_dict({k[5:]: v for k, v in ck["critic"].items() if k.startswith("norm.")})
+        pi_frozen_until = start_it + args.critic_warmup_iters
+        print(f"[resume] critic layout changed: re-initialized; policy frozen until it {pi_frozen_until}", flush=True)
 
 
 ERR_FLOOR = networks.WM_ERR_FLOOR.to(dev)
@@ -205,8 +216,11 @@ def policy_update():
     c = alive[-1]
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
+    v_end_max = torch.zeros((), device=dev)
     if not args.no_critic:
-        J = J + (args.gamma**HZ) * c * critic(_critic_input(S, f, xi_n, g))
+        v_end = critic(_critic_input(S, f, xi_n, g))
+        v_end_max = v_end.detach().max()  # before the clamp: above V_MAX means the critic overestimates
+        J = J + (args.gamma**HZ) * c * v_end.clamp(max=V_MAX)
     loss = -J.mean()
     if PROFILE:
         torch.cuda.synchronize(); tq1 = time.time()
@@ -216,7 +230,7 @@ def policy_update():
         torch.cuda.synchronize(); tq2 = time.time()
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     nn.utils.clip_grad_value_(pi.parameters(), 0.1)
-    if torch.isfinite(gn):
+    if torch.isfinite(gn) and it >= pi_frozen_until:
         opt_pi.step()
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
@@ -237,7 +251,7 @@ def policy_update():
             for t in range(HZ - 1, -1, -1):
                 R = rews[t] + args.gamma * (1 - dones[t]) * ((1 - args.lam) * V[t + 1] + args.lam * R)
                 targets.append(R)
-            targets = torch.stack(targets[::-1])  # (H, B)
+            targets = torch.stack(targets[::-1]).clamp(max=V_MAX)  # (H, B)
         Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
         n = Xf.shape[0]
         mb = n // args.critic_minibatches
@@ -253,7 +267,7 @@ def policy_update():
     if PROFILE:
         torch.cuda.synchronize()
         print(f"[prof] imagine fwd {1e3*(tq1-tq0):.0f} ms | bwd {1e3*(tq2-tq1):.0f} ms | critic {1e3*(time.time()-tq2):.0f} ms", flush=True)
-    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
+    return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach(), v_end_max
 
 
 # ------------------------------------------------------------------------------------------------
@@ -302,7 +316,7 @@ with launch_simulation(sim_cfg, args):
     t_start = t_session - wall_offset
     t_log = time.time()
     step_acc = 0.0
-    agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
+    agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": [], "vmax": []}
     guard = DivergenceGuard()
     diverged = False
     for it in range(start_it, args.iterations):
@@ -325,11 +339,11 @@ with launch_simulation(sim_cfg, args):
             torch.cuda.synchronize(); tp2 = time.time()
         agg["wm"].append(l), agg["wm8"].append(e8)
         if it >= args.wm_only_iters:
-            pl, vl, ir, gn, surv = policy_update()
+            pl, vl, ir, gn, surv, vmax = policy_update()
             if prof:
                 torch.cuda.synchronize(); tp3 = time.time()
                 print(f"[prof] collect {1e3*(tp1-tp0):.0f} ms ({n} steps) | wm {1e3*(tp2-tp1):.0f} ms | policy+critic {1e3*(tp3-tp2):.0f} ms", flush=True)
-            agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+            agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv), agg["vmax"].append(vmax)
         if (it + 1) % args.log_every == 0:
             mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
             ips = args.log_every / (time.time() - t_log)
@@ -340,7 +354,8 @@ with launch_simulation(sim_cfg, args):
                    mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
-            print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
+            v_end_peak = max((float(x) for x in agg["vmax"]), default=0.0)  # highest unclamped critic value at a rollout end
+            print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} vmax {v_end_peak:.2f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
                   f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
             agg = {k: [] for k in agg}

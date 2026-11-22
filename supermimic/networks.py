@@ -163,7 +163,8 @@ class Policy(nn.Module):
 class Critic(nn.Module):
     def __init__(self, in_dim: int):
         super().__init__()
-        self.net = mlp(in_dim, [256, 128], 1)
+        # LayerNorm + GELU as in the authors' code (HybridRobotics/supermimic): bounds the features on unseen states
+        self.net = mlp(in_dim, [256, 128], 1, act=nn.GELU, layer_norm=True)
         self.norm = RunningNorm(in_dim)
 
     def forward(self, x):
