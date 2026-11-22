@@ -21,8 +21,10 @@ BONES_CLIPS=134410  # motions left by tools/pack_motions.py --drop_support_props
 MOTION_ARG=""
 [ "$MOTIONS" = bones ] && MOTION_ARG="--motion_dir $BONES_NPZ"
 
+# the container log (PID 1's stdout) stays readable in the RunPod console after the pod stops; SSH and the volume do not
+to_console() { tee -a "$VOL/start.log" > /proc/1/fd/1 2>/dev/null || true; }
 stop_pod() {
-  echo "[start.sh] $(date -u +%FT%TZ) stopping pod: $1" | tee -a "$VOL/start.log"
+  echo "[start.sh] $(date -u +%FT%TZ) stopping pod: $1" | to_console
   [ "$AUTOSTOP" = 1 ] || return 0
   runpodctl pod stop "${RUNPOD_POD_ID:-}" || echo "[start.sh] runpodctl stop FAILED; stop the pod by hand" | tee -a "$VOL/start.log"
 }
@@ -37,6 +39,7 @@ if [ "${1:-}" = pipeline ]; then
   rc=${PIPESTATUS[0]}
   tmux kill-session -t eval_main 2>/dev/null
   python supermimic/evaluate.py --run_dir "logs/$RUN" $LATEST $MOTION_ARG ${EVAL_ARGS:-} 2>&1 | tee -a "logs/$RUN/eval_stdout.log"
+  grep "^\[eval\] it " "logs/$RUN/eval_stdout.log" | tail -3 | to_console
   if [ "$rc" -ne 0 ]; then stop_pod "training FAILED (exit $rc), see logs/$RUN/stdout.log"; else stop_pod "training and evaluation finished"; fi
   exit 0
 fi
