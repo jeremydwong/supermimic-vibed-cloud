@@ -4,6 +4,7 @@
 # AUTOSTOP (1: stop the pod after training/eval or when the budget is spent), TRAIN_ARGS, EVAL_ARGS,
 # MOTIONS (lafan1 | bones: BONES-SEED, needs HF_TOKEN of an account that accepted its license),
 # SKIP_GPU_CHECK (1: let the preflight pass without a GPU, for local tests only),
+# RESTORE_FROM (a checkpoint file in the run's log directory to resume from instead of last.pt, applied once),
 # PIECE_HOURS (0: off. Else each boot trains until about this many hours after boot, evaluates the newest checkpoint
 # and stops; the next start resumes from last.pt. BUDGET_HOURS then caps the sum over all pieces).
 set -uo pipefail
@@ -32,6 +33,12 @@ stop_pod() {
 # training, then evaluation of any checkpoints the watcher has not scored, then stop (runs in tmux)
 if [ "${1:-}" = pipeline ]; then
   RESUME="" PIECE_ARGS="" LATEST=""
+  # RESTORE_FROM (a file in logs/$RUN): resume from it instead of last.pt. Done once; a marker file records it.
+  if [ -n "${RESTORE_FROM:-}" ] && [ -f "logs/$RUN/$RESTORE_FROM" ] && [ ! -f "logs/$RUN/.restored_$RESTORE_FROM" ]; then
+    [ -f "logs/$RUN/last.pt" ] && mv "logs/$RUN/last.pt" "logs/$RUN/last_replaced_$(date -u +%Y%m%dT%H%M%S).pt"
+    cp "logs/$RUN/$RESTORE_FROM" "logs/$RUN/last.pt" && touch "logs/$RUN/.restored_$RESTORE_FROM"
+    echo "[start.sh] $(date -u +%FT%TZ) resuming from $RESTORE_FROM" | to_console
+  fi
   [ -f "logs/$RUN/last.pt" ] && RESUME="--resume logs/$RUN/last.pt"
   # leave room after training for the evaluation of all clips (~12 min on BONES-SEED) and the stop
   [ "$PIECE_HOURS" != 0 ] && PIECE_ARGS="--stop_after_hours $(python3 -c "print(max(0.1, $PIECE_HOURS - ($(date +%s) - $2) / 3600 - 0.35))")" && LATEST=--latest
