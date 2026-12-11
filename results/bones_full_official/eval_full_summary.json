@@ -1,0 +1,45 @@
+{
+  "step": 1599999,
+  "updates": 320000,
+  "n_clips": 134349,
+  "n_passed": 133274,
+  "n_failed": 1075,
+  "pass_rate_pct": 99.1998,
+  "norm_return_mean": 0.912158,
+  "norm_return_frame_weighted": 0.917836,
+  "norm_return_median": 0.9384,
+  "percentiles": {
+    "p05": 0.7787,
+    "p10": 0.8276,
+    "p25": 0.8884,
+    "p75": 0.9688,
+    "p90": 0.9803,
+    "p95": 0.9841
+  },
+  "focus_flip": {
+    "regex": "flip",
+    "n_clips": 56,
+    "n_failed": 5,
+    "norm_return": 0.7172308564186096
+  },
+  "instant_death_infeasible_start_lt_0_05": 873,
+  "pass_rate_excl_instant_death_pct": 99.8487,
+  "top_failure_prefixes": {
+    "sit_on": 396,
+    "sitting_legs": 271,
+    "handstand_ff": 70,
+    "kneeling_stop": 38,
+    "kneeling_loop": 35,
+    "crouch_ff": 34,
+    "sit_cross": 31,
+    "high_jump": 20,
+    "turn_handstand": 11,
+    "jog_ff": 10,
+    "safety_roll": 10,
+    "walk_ff": 9,
+    "crawl_ff": 8,
+    "handstand_idle": 8,
+    "mohak_turn": 6
+  },
+  "elapsed_s": 1237.3
+}
